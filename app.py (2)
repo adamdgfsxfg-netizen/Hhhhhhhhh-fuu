@@ -1,0 +1,1621 @@
+# بوت استضافه من مطور ادم حب هاي كلمه اذا تحذفها مابري ذمتك اليوم دين
+
+import asyncio
+import ast
+import base64
+import html
+import importlib.util
+import json
+import mimetypes
+import os
+import re
+import signal
+import shutil
+import sqlite3
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+
+def php_bridge(php, entry):
+    import signal
+    import socket
+    import subprocess
+    import requests as rq
+
+    entry = Path(entry)
+    root = entry.parent
+    pat = re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b")
+    token = None
+    for f in [entry] + sorted(root.rglob("*.php")):
+        try:
+            m = pat.search(f.read_text("utf-8", errors="ignore"))
+        except Exception:
+            continue
+        if m:
+            token = m.group(0)
+            break
+    if not token:
+        print("bridge: لم يتم العثور على توكن البوت داخل ملفات php", flush=True)
+        sys.exit(1)
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    srv = subprocess.Popen([php, "-d", "display_errors=1", "-d", "allow_url_fopen=1",
+                            "-S", f"127.0.0.1:{port}", "-t", str(root)], cwd=str(root))
+
+    def stop(*_):
+        try:
+            srv.terminate()
+        except Exception:
+            pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    time.sleep(1.5)
+    api = f"https://api.telegram.org/bot{token}"
+    try:
+        rq.get(api + "/deleteWebhook", timeout=20)
+    except Exception as e:
+        print("deleteWebhook:", e, flush=True)
+    target = f"http://127.0.0.1:{port}/{entry.name}"
+    print(f"php bridge started: {target}", flush=True)
+    offset = None
+    while srv.poll() is None:
+        try:
+            r = rq.get(api + "/getUpdates", params={"timeout": 25, "offset": offset},
+                       timeout=40).json()
+            for u in r.get("result", []):
+                offset = u["update_id"] + 1
+                try:
+                    rq.post(target, json=u, timeout=60)
+                except Exception as e:
+                    print("forward error:", e, flush=True)
+        except Exception as e:
+            print("poll error:", e, flush=True)
+            time.sleep(3)
+    sys.exit(1)
+
+
+if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "--php-bridge":
+    php_bridge(sys.argv[2], sys.argv[3])
+    sys.exit(0)
+
+import requests
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import CommandStart
+from aiogram.types import (BotCommand, CallbackQuery, ErrorEvent, FSInputFile,
+                           InlineKeyboardButton, InlineKeyboardMarkup, Message)
+
+TOKEN = "8606267893:AAF2jyUFkyiwlBj7Um6bs_g1pnb43fOn0Wg"
+OWNER_ID = 5632401575
+USER_LIMIT = 10
+IMG_API = "https://basepic.com/api/v1/images"
+PHP_BIN = ""
+
+UPLOAD_API_KEY = "sl2IWHBRwLwc8uBui8skKBpddyrCZiYt"
+UPLOAD_URL = "https://upload.gofile.io/uploadfile"
+
+BASE = Path(__file__).resolve().parent
+UPLOADS = BASE / "uploads"
+TMP = BASE / "tmp"
+UPLOADS.mkdir(exist_ok=True)
+TMP.mkdir(exist_ok=True)
+
+KIND_NAMES = {"py": "بايثون", "zip": "zip", "js": "جافا سكربت",
+              "php": "php", "image": "صوره"}
+KIND_EXT = {"py": ".py", "zip": ".zip", "js": ".js", "php": ".php"}
+CANDIDATES = ["main.py", "bot.py", "app.py", "index.py", "run.py", "start.py",
+              "index.js", "main.js", "bot.js", "app.js",
+              "index.php", "bot.php", "main.php"]
+PIP_MAP = {
+    "telebot": "pyTelegramBotAPI", "PIL": "Pillow", "cv2": "opencv-python",
+    "yaml": "PyYAML", "bs4": "beautifulsoup4", "telegram": "python-telegram-bot",
+    "dotenv": "python-dotenv", "Crypto": "pycryptodome", "sklearn": "scikit-learn",
+    "pyrogram": "pyrogram tgcrypto", "telethon": "telethon", "serial": "pyserial",
+    "dateutil": "python-dateutil", "magic": "python-magic",
+    "discord": "discord.py", "nacl": "PyNaCl", "nextcord": "nextcord",
+    "disnake": "disnake", "interactions": "discord-py-interactions",
+    "aiohttp": "aiohttp", "wavelink": "wavelink",
+    "distutils": "setuptools", "pkg_resources": "setuptools",
+}
+NODE_BUILTIN = {"fs", "path", "http", "https", "os", "util", "events", "crypto",
+                "stream", "url", "child_process", "zlib", "net", "readline",
+                "buffer", "querystring", "assert", "timers", "tls", "dns", "cluster"}
+
+db = sqlite3.connect(BASE / "data.db", check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.executescript("""
+CREATE TABLE IF NOT EXISTS users(
+    id INTEGER PRIMARY KEY, username TEXT, name TEXT, joined INTEGER);
+CREATE TABLE IF NOT EXISTS files(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT,
+    name TEXT, kind TEXT, status TEXT, active INTEGER DEFAULT 0,
+    url TEXT, created INTEGER);
+""")
+try:
+    db.execute("ALTER TABLE files ADD COLUMN tag TEXT DEFAULT 'telegram'")
+except sqlite3.OperationalError:
+    pass
+db.commit()
+
+
+def q(sql, args=()):
+    return db.execute(sql, args).fetchall()
+
+
+def q1(sql, args=()):
+    r = db.execute(sql, args).fetchone()
+    return r
+
+
+def ex(sql, args=()):
+    cur = db.execute(sql, args)
+    db.commit()
+    return cur.lastrowid
+
+
+def file_dir(fid):
+    return UPLOADS / str(fid)
+
+
+def is_owner(uid):
+    return uid == OWNER_ID
+
+
+def count_files(uid, include_pending=True):
+    if include_pending:
+        return q1("SELECT COUNT(*) c FROM files WHERE user_id=?", (uid,))["c"]
+    return q1("SELECT COUNT(*) c FROM files WHERE user_id=? AND status='approved'",
+              (uid,))["c"]
+
+
+def B(text, data, style=None):
+    kw = {"text": text, "callback_data": data}
+    if style:
+        kw["style"] = style
+    return InlineKeyboardButton(**kw)
+
+
+def KB(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def home_kb():
+    return KB([
+        [B("رفع ملف بايثون", "up:py", "success"), B("رفع ملف zip", "up:zip", "success")],
+        [B("رفع ملف جافا سكربت", "up:js", "success"), B("رفع ملف php", "up:php", "success")],
+        [B("رفع بوت ديسكورد", "dup", "success")],
+        [B("رفع صوره", "up:image", "primary")],
+        [B("استخراج رابط الملفات", "up:link", "primary")],
+        [B("قائمه ملفات", "lst", "primary")],
+    ])
+
+
+def back_kb(data="home"):
+    return KB([[B("رجوع", data, "primary")]])
+
+
+def welcome_text(user):
+    return (f"اهلا بك عزيزي {html.escape(user.full_name)}\n"
+            f"ايديك: <code>{user.id}</code>\n"
+            f"عدد الملفات المرفوعه: {count_files(user.id, False)}")
+
+
+procs = {}
+starting = set()
+deps_done = set()
+crashes = {}
+last_start = {}
+waiting = {}
+
+
+def running(fid):
+    p = procs.get(fid)
+    return p is not None and p.returncode is None
+
+
+PIP_ENV = dict(os.environ, PIP_DISABLE_PIP_VERSION_CHECK="1",
+               PIP_ROOT_USER_ACTION="ignore", PIP_NO_INPUT="1")
+
+
+async def sh(cmd, cwd, log, env=None):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, cwd=str(cwd), stdout=log, stderr=asyncio.subprocess.STDOUT, env=env)
+        return await proc.wait()
+    except FileNotFoundError:
+        if hasattr(log, "write"):
+            log.write(f"command not found: {cmd[0]}\n".encode())
+            log.flush()
+        return 127
+
+
+async def pip_install(pkgs, cwd, log):
+    base = [sys.executable, "-m", "pip", "install", "-q", "--retries", "2", "--timeout", "30"]
+    rc = await sh(base + pkgs, cwd, log, PIP_ENV)
+    if rc == 0:
+        return 0
+    if await sh([sys.executable, "-m", "pip", "--version"], cwd, asyncio.subprocess.DEVNULL, PIP_ENV) != 0:
+        await sh([sys.executable, "-m", "ensurepip", "--upgrade"], cwd, log, PIP_ENV)
+        rc = await sh(base + pkgs, cwd, log, PIP_ENV)
+        if rc == 0:
+            return 0
+    for extra in (["--break-system-packages"], ["--user"], ["--user", "--break-system-packages"]):
+        rc = await sh(base + extra + pkgs, cwd, log, PIP_ENV)
+        if rc == 0:
+            return 0
+    return rc
+
+
+async def install_requirements(root, log):
+    if await pip_install(["-r", "requirements.txt"], root, log) == 0:
+        return True
+    ok = True
+    for line in (root / "requirements.txt").read_text("utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "-")):
+            continue
+        if await pip_install([line], root, log) != 0:
+            name = re.split(r"[<>=!~\[; ]", line, maxsplit=1)[0]
+            if not name or await pip_install([name], root, log) != 0:
+                ok = False
+    return ok
+
+
+def prepare_zip(fid):
+    d = file_dir(fid)
+    src = d / "src"
+    if src.exists():
+        return
+    src.mkdir(parents=True)
+    root = src.resolve()
+    with zipfile.ZipFile(d / "upload.zip") as z:
+        for m in z.infolist():
+            target = (src / m.filename).resolve()
+            if not str(target).startswith(str(root)):
+                raise ValueError("unsafe zip path")
+        z.extractall(src)
+
+
+def find_root(src):
+    items = [p for p in src.iterdir() if p.name != "__MACOSX"]
+    if len(items) == 1 and items[0].is_dir():
+        return items[0]
+    return src
+
+
+def find_entry(root, kind):
+    if kind in ("py", "js", "php"):
+        return next(root.glob("*" + KIND_EXT[kind]), None)
+    pj = root / "package.json"
+    if pj.exists():
+        try:
+            main = json.loads(pj.read_text("utf-8", errors="ignore")).get("main")
+            if main and (root / main).exists():
+                return root / main
+        except Exception:
+            pass
+    for c in CANDIDATES:
+        if (root / c).exists():
+            return root / c
+    for c in CANDIDATES:
+        f = next(root.rglob(c), None)
+        if f:
+            return f
+    return None
+
+
+_STD = None
+
+
+def stdlib_names():
+    global _STD
+    if _STD is None:
+        names = set(getattr(sys, "stdlib_module_names", ()))
+        if not names:
+            import sysconfig
+            names |= set(sys.builtin_module_names)
+            try:
+                for x in Path(sysconfig.get_paths()["stdlib"]).iterdir():
+                    names.add(x.stem if x.suffix == ".py" else x.name.split(".")[0])
+            except Exception:
+                pass
+        _STD = names
+    return _STD
+
+
+def missing_py_modules(root):
+    importlib.invalidate_caches()
+    names = set()
+    for f in root.rglob("*.py"):
+        try:
+            tree = ast.parse(f.read_text("utf-8", errors="ignore"))
+        except Exception:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    names.add(a.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names.add(node.module.split(".")[0])
+    local = {p.stem for p in root.rglob("*.py")}
+    local |= {p.name for p in root.iterdir() if p.is_dir()}
+    out = []
+    for n in names - stdlib_names() - local:
+        try:
+            if importlib.util.find_spec(n) is None:
+                out.append(n)
+        except Exception:
+            out.append(n)
+    return out
+
+
+def missing_node_modules(root):
+    pkgs = set()
+    pat = re.compile(r"""require\(\s*['"]([^'"./][^'"]*)['"]\s*\)|from\s+['"]([^'"./][^'"]*)['"]""")
+    for f in root.rglob("*.js"):
+        if "node_modules" in f.parts:
+            continue
+        for a, b in pat.findall(f.read_text("utf-8", errors="ignore")):
+            n = a or b
+            if n.startswith("node:"):
+                continue
+            parts = n.split("/")
+            n = "/".join(parts[:2]) if n.startswith("@") else parts[0]
+            if n not in NODE_BUILTIN:
+                pkgs.add(n)
+    return sorted(pkgs)
+
+
+async def install_deps(kind, root, log):
+    ok = True
+    if kind in ("py", "zip"):
+        if (root / "requirements.txt").exists():
+            ok = await install_requirements(root, log) and ok
+        for n in missing_py_modules(root):
+            ok = (await pip_install(PIP_MAP.get(n, n).split(), root, log) == 0) and ok
+    if kind in ("js", "zip"):
+        if (root / "package.json").exists():
+            ok = (await sh(["npm", "install", "--silent"], root, log) == 0) and ok
+        else:
+            pk = missing_node_modules(root)
+            if pk:
+                ok = (await sh(["npm", "install", "--silent", *pk], root, log) == 0) and ok
+    return ok
+
+
+def kill_stale(fid):
+    base = str(file_dir(fid).resolve())
+    me = os.getpid()
+    try:
+        pids = [int(x) for x in os.listdir("/proc") if x.isdigit()]
+    except Exception:
+        return
+    for pid in pids:
+        if pid == me:
+            continue
+        try:
+            if os.readlink(f"/proc/{pid}/cwd").startswith(base + os.sep):
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            continue
+
+
+def trim_log(path, limit=2_000_000, keep=200_000):
+    try:
+        if path.exists() and path.stat().st_size > limit:
+            tail = path.read_bytes()[-keep:]
+            path.write_bytes(tail)
+    except Exception:
+        pass
+
+
+def find_php():
+    if PHP_BIN and Path(PHP_BIN).exists():
+        return PHP_BIN
+    for n in ("php", "php-cli", "php8.4", "php8.3", "php8.2", "php8.1", "php8.0",
+              "php8", "php7.4", "php7"):
+        p = shutil.which(n)
+        if p:
+            return p
+    for p in ("/usr/bin/php", "/usr/local/bin/php", "/opt/php/bin/php",
+              "/data/data/com.termux/files/usr/bin/php"):
+        if Path(p).exists():
+            return p
+    return None
+
+
+def is_php_webhook(entry):
+    for f in [entry] + list(entry.parent.glob("*.php"))[:20]:
+        try:
+            if "php://input" in f.read_text("utf-8", errors="ignore"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+async def start_file(fid):
+    row = q1("SELECT * FROM files WHERE id=?", (fid,))
+    if not row or row["kind"] == "image":
+        return False, "ملف غير صالح"
+    if running(fid):
+        return True, "الملف يعمل بالفعل"
+    if fid in starting:
+        return False, "جاري التشغيل"
+    starting.add(fid)
+    last_start[fid] = time.time()
+    d = file_dir(fid)
+    trim_log(d / "log.txt")
+    logf = open(d / "log.txt", "ab")
+    try:
+        logf.write(f"\n--- start {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
+        logf.flush()
+        kill_stale(fid)
+        kind = row["kind"]
+        if kind == "zip":
+            await asyncio.to_thread(prepare_zip, fid)
+        src = d / "src"
+        root = find_root(src) if kind == "zip" else src
+        entry = find_entry(root, kind)
+        if not entry:
+            return False, "لم يتم العثور على ملف التشغيل الرئيسي"
+        ext = entry.suffix
+        if ext == ".py":
+            cmd = [sys.executable, "-u", str(entry)]
+        elif ext == ".js":
+            if not shutil.which("node"):
+                return False, "node غير منصب على الاستضافه"
+            cmd = ["node", str(entry)]
+        elif ext == ".php":
+            php = find_php()
+            if not php:
+                return False, "php غير منصب على الاستضافه، ثبّت php-cli مع php-curl"
+            if is_php_webhook(entry):
+                cmd = [sys.executable, str(Path(__file__).resolve()), "--php-bridge",
+                       php, str(entry)]
+            else:
+                cmd = [php, "-d", "display_errors=1", "-d", "allow_url_fopen=1",
+                       "-d", "max_execution_time=0", str(entry)]
+        else:
+            return False, f"البيئه لا تدعم تشغيل {ext}"
+        deps_ok = True
+        if fid not in deps_done:
+            deps_ok = await install_deps(kind, root, logf)
+            if deps_ok:
+                deps_done.add(fid)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, cwd=str(entry.parent), stdout=logf,
+            stderr=asyncio.subprocess.STDOUT)
+        procs[fid] = proc
+        ex("UPDATE files SET active=1 WHERE id=?", (fid,))
+        await asyncio.sleep(2)
+        if proc.returncode is not None:
+            extra = " (فشل تثبيت بعض المتطلبات)" if not deps_ok else ""
+            return False, f"توقف الملف{extra}: {last_error_line(fid)[:140]} (يعاد تشغيله تلقائيا)"
+        return True, "تم التشغيل"
+    except Exception as e:
+        logf.write(f"error: {e!r}\n".encode())
+        return False, str(e)[:180]
+    finally:
+        logf.close()
+        starting.discard(fid)
+
+
+async def stop_file(fid, keep_active=False):
+    p = procs.pop(fid, None)
+    if p and p.returncode is None:
+        p.terminate()
+        try:
+            await asyncio.wait_for(p.wait(), 5)
+        except asyncio.TimeoutError:
+            p.kill()
+    if not keep_active:
+        ex("UPDATE files SET active=0 WHERE id=?", (fid,))
+    kill_stale(fid)
+
+
+tried = {}
+notified = set()
+
+
+def last_error_line(fid):
+    lp = file_dir(fid) / "log.txt"
+    try:
+        tail = lp.read_bytes()[-6000:].decode("utf-8", "ignore").rsplit("--- start", 1)[-1]
+    except Exception:
+        return ""
+    lines = [x.strip() for x in tail.splitlines() if x.strip()]
+    errs = [x for x in lines if re.search(r"error|exception|fatal|cannot|not found|undefined", x, re.I)]
+    return (errs or lines or [""])[-1][:300]
+
+
+async def autofix(fid):
+    row = q1("SELECT * FROM files WHERE id=?", (fid,))
+    lp = file_dir(fid) / "log.txt"
+    if not row or not lp.exists():
+        return []
+    tail = lp.read_bytes()[-6000:].decode("utf-8", "ignore").rsplit("--- start", 1)[-1]
+    src = file_dir(fid) / "src"
+    if not src.exists():
+        return []
+    root = find_root(src) if row["kind"] == "zip" else src
+    done = tried.setdefault(fid, set())
+    fixed = []
+    logf = open(lp, "ab")
+    try:
+        for mod in dict.fromkeys(re.findall(r"No module named '([^']+)'", tail)):
+            top = mod.split(".")[0]
+            if next(root.rglob(top + ".py"), None) or (root / top).exists():
+                continue
+            pkg = PIP_MAP.get(top, top)
+            if ("pip", pkg) in done:
+                continue
+            done.add(("pip", pkg))
+            logf.write(f"[auto-fix] pip install {pkg}\n".encode())
+            logf.flush()
+            if await pip_install(pkg.split(), root, logf) == 0:
+                fixed.append(pkg)
+        for mod in dict.fromkeys(re.findall(r"Cannot find module '([^'./][^']*)'", tail)):
+            parts = mod.split("/")
+            pkg = "/".join(parts[:2]) if mod.startswith("@") else parts[0]
+            if ("npm", pkg) in done or pkg in NODE_BUILTIN_FIX:
+                continue
+            done.add(("npm", pkg))
+            logf.write(f"[auto-fix] npm install {pkg}\n".encode())
+            logf.flush()
+            if await sh(["npm", "install", "--silent", pkg], root, logf) == 0:
+                fixed.append(pkg)
+    finally:
+        logf.close()
+    return fixed
+
+
+NODE_BUILTIN_FIX = {"fs", "path", "http", "https", "os", "util", "events", "crypto",
+                    "stream", "url", "child_process", "zlib", "net", "readline"}
+
+
+async def notify_crash(fid):
+    row = q1("SELECT * FROM files WHERE id=?", (fid,))
+    if not row:
+        return
+    err = last_error_line(fid)
+    hint = ""
+    if "curl_init" in err or "undefined function" in err:
+        hint = "\nيبدو ان امتداد php المطلوب غير منصب على الاستضافه."
+    text = (f"الملف {html.escape(row['name'])} يتوقف باستمرار ولم يتمكن البوت من اصلاحه تلقائيا.\n"
+            f"اخر خطأ:\n<pre>{html.escape(err)}</pre>{hint}\nراجع السجل من لوحه الملف.")
+    for target in {row["user_id"], OWNER_ID}:
+        try:
+            await bot.send_message(target, text)
+        except Exception:
+            pass
+
+
+async def monitor():
+    while True:
+        await asyncio.sleep(5)
+        try:
+            for r in q("SELECT id FROM files WHERE status='approved' AND active=1 AND kind!='image'"):
+                fid = r["id"]
+                now = time.time()
+                if running(fid):
+                    if now - last_start.get(fid, now) > 120:
+                        crashes[fid] = 0
+                        notified.discard(fid)
+                    continue
+                if fid in starting:
+                    continue
+                n = crashes.get(fid, 0)
+                if now - last_start.get(fid, 0) < min(5 * 2 ** n, 60):
+                    continue
+                crashes[fid] = n + 1
+                if await autofix(fid):
+                    crashes[fid] = 0
+                elif n + 1 >= 5 and fid not in notified:
+                    notified.add(fid)
+                    asyncio.create_task(notify_crash(fid))
+                await start_file(fid)
+        except Exception as e:
+            print("monitor error:", repr(e), flush=True)
+
+
+async def restore_all():
+    for r in q("SELECT id FROM files WHERE status='approved' AND active=1 AND kind!='image'"):
+        await start_file(r["id"])
+
+
+def upload_image(path):
+    mime = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+    try:
+        with open(path, "rb") as f:
+            r = requests.post(IMG_API, files={"image": (path.name, f, mime)}, timeout=120)
+        j = r.json()
+        if r.status_code == 201 and j.get("image_url"):
+            return j["image_url"]
+    except Exception:
+        pass
+    return None
+
+
+def upload_file_link(path, name):
+    try:
+        with open(path, "rb") as f:
+            r = requests.post(UPLOAD_URL, headers={"Authorization": f"Bearer {UPLOAD_API_KEY}"},
+                              files={"file": (name, f)}, timeout=600)
+        j = r.json()
+        if j.get("status") == "ok":
+            return j["data"].get("downloadPage")
+    except Exception:
+        pass
+    return None
+
+
+bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher()
+
+
+WELCOME_IMG = BASE / "welcome.jpg"
+welcome_file_id = None
+
+
+async def send_home(msg: Message, user):
+    global welcome_file_id
+    text = welcome_text(user)
+    try:
+        if not WELCOME_IMG.exists():
+            WELCOME_IMG.write_bytes(base64.b64decode(WELCOME_B64))
+        photo = welcome_file_id or FSInputFile(WELCOME_IMG)
+        sent = await msg.answer_photo(photo, caption=text, reply_markup=home_kb())
+        welcome_file_id = sent.photo[-1].file_id
+    except Exception:
+        welcome_file_id = None
+        await msg.answer(text, reply_markup=home_kb())
+
+
+async def edit(cb: CallbackQuery, text, kb=None):
+    m = cb.message
+    try:
+        if m.photo:
+            await m.delete()
+            await m.answer(text, reply_markup=kb)
+        else:
+            await m.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+
+
+def can_access(row, uid):
+    return row is not None and (row["user_id"] == uid or is_owner(uid))
+
+
+def back_target(row, viewer):
+    if is_owner(viewer) and row["user_id"] != OWNER_ID:
+        return f"uf:{row['user_id']}"
+    if row["kind"] == "image":
+        return "li"
+    return "ld" if row["tag"] == "discord" else "lb"
+
+
+def file_panel(row, viewer):
+    state = "يعمل" if running(row["id"]) else "متوقف"
+    text = (f"<b>{html.escape(row['name'])}</b>\n"
+            f"المنصه: {'ديسكورد' if row['tag'] == 'discord' else 'تيليجرام'}\n"
+            f"النوع: {KIND_NAMES[row['kind']]}\n"
+            f"الحاله: {state}\n"
+            f"رقم الملف: {row['id']}")
+    fid = row["id"]
+    kb = KB([
+        [B("تشغيل", f"run:{fid}", "success"), B("ايقاف", f"stop:{fid}", "danger")],
+        [B("اعاده تشغيل", f"rst:{fid}", "primary"), B("السجل", f"log:{fid}", "primary")],
+        [B("حذف", f"del:{fid}", "danger")],
+        [B("رجوع", back_target(row, viewer), "primary")],
+    ])
+    return text, kb
+
+
+@dp.message(CommandStart())
+async def cmd_start(m: Message):
+    u = m.from_user
+    ex("INSERT OR REPLACE INTO users(id,username,name,joined) VALUES(?,?,?,?)",
+       (u.id, u.username or "", u.full_name, int(time.time())))
+    waiting.pop(u.id, None)
+    await send_home(m, u)
+
+
+@dp.callback_query()
+async def on_cb(cb: CallbackQuery):
+    data = cb.data or ""
+    uid = cb.from_user.id
+    act, _, arg = data.partition(":")
+
+    if act == "home":
+        waiting.pop(uid, None)
+        try:
+            await cb.message.delete()
+        except TelegramBadRequest:
+            pass
+        await send_home(cb.message, cb.from_user)
+
+    elif act == "up":
+        kind, _, tag = arg.partition(":")
+        if kind != "link" and not is_owner(uid) and count_files(uid) >= USER_LIMIT:
+            return await cb.answer(f"وصلت للحد الاقصى ({USER_LIMIT} ملفات)", show_alert=True)
+        waiting[uid] = (kind, "discord" if tag == "d" else "telegram")
+        prompt = {"image": "دز صورتك", "link": "دز ملف او حوله الى البوت"}.get(
+            kind, "دز ملفك\nويمكنك ارسال ملف requirements.txt قبله او بعده وسيتم تثبيت المتطلبات تلقائيا"
+            if kind in ("py", "zip") else "دز ملفك")
+        await edit(cb, prompt, back_kb("dup" if tag == "d" else "home"))
+
+    elif act == "dup":
+        waiting.pop(uid, None)
+        await edit(cb, "اختر صيغه بوت الديسكورد", KB([
+            [B("بايثون discord.py", "up:py:d", "success"), B("جافا سكربت discord.js", "up:js:d", "success")],
+            [B("zip", "up:zip:d", "success")],
+            [B("رجوع", "home", "primary")],
+        ]))
+
+    elif act == "lst":
+        waiting.pop(uid, None)
+        rows = [
+            [B("ملفات بوتات تيليجرام", "lb", "primary"), B("ملفات بوتات ديسكورد", "ld", "primary")],
+            [B("ملفات صور", "li", "primary")],
+        ]
+        if is_owner(uid):
+            rows.append([B("ملفات المستخدمين", "us", "success")])
+        rows.append([B("رجوع", "home", "primary")])
+        await edit(cb, "اختر القائمه", KB(rows))
+
+    elif act in ("lb", "ld"):
+        tag = "discord" if act == "ld" else "telegram"
+        rows = q("SELECT * FROM files WHERE user_id=? AND kind!='image' AND status='approved' AND tag=? ORDER BY id DESC LIMIT 40", (uid, tag))
+        kb = [[B(r["name"], f"f:{r['id']}", "success" if running(r["id"]) else "danger")] for r in rows]
+        kb.append([B("رجوع", "lst", "primary")])
+        title = "ملفات بوتات ديسكورد" if tag == "discord" else "ملفات بوتات تيليجرام"
+        await edit(cb, title if rows else "لا توجد ملفات", KB(kb))
+
+    elif act == "li":
+        rows = q("SELECT * FROM files WHERE user_id=? AND kind='image' ORDER BY id DESC LIMIT 40", (uid,))
+        kb = [[B(f"صوره {r['id']}", f"img:{r['id']}", "primary")] for r in rows]
+        kb.append([B("رجوع", "lst", "primary")])
+        await edit(cb, "ملفات الصور" if rows else "لا توجد صور", KB(kb))
+
+    elif act == "us":
+        if not is_owner(uid):
+            return await cb.answer("للمالك فقط", show_alert=True)
+        rows = q("""SELECT f.user_id, COUNT(*) c, u.username un, u.name nm
+                    FROM files f LEFT JOIN users u ON u.id = f.user_id
+                    WHERE f.user_id != ? AND f.status = 'approved'
+                    GROUP BY f.user_id ORDER BY MAX(f.id) DESC LIMIT 40""", (OWNER_ID,))
+        kb = []
+        for r in rows:
+            label = f"@{r['un']}" if r["un"] else (r["nm"] or str(r["user_id"]))
+            kb.append([B(f"{label} ({r['c']})", f"uf:{r['user_id']}", "primary")])
+        kb.append([B("رجوع", "lst", "primary")])
+        await edit(cb, "المستخدمين الذين رفعوا ملفات" if rows else "لا توجد ملفات للمستخدمين", KB(kb))
+
+    elif act == "uf":
+        if not is_owner(uid):
+            return await cb.answer("للمالك فقط", show_alert=True)
+        rows = q("SELECT * FROM files WHERE user_id=? AND status='approved' ORDER BY id DESC LIMIT 40", (arg,))
+        info = q1("SELECT username, name FROM users WHERE id=?", (arg,))
+        who = (f"@{info['username']}" if info and info["username"] else (info["name"] if info else arg))
+        kb = []
+        for r in rows:
+            if r["kind"] == "image":
+                kb.append([B(f"صوره {r['id']}", f"img:{r['id']}", "primary")])
+            else:
+                kb.append([B(r["name"], f"f:{r['id']}", "success" if running(r["id"]) else "danger")])
+        kb.append([B("رجوع", "us", "primary")])
+        await edit(cb, f"ملفات {html.escape(str(who))}\nالايدي: <code>{arg}</code>" if rows else "لا توجد ملفات", KB(kb))
+
+    elif act == "img":
+        row = q1("SELECT * FROM files WHERE id=?", (arg,))
+        if not can_access(row, uid):
+            return await cb.answer("غير مسموح", show_alert=True)
+        await edit(cb, row["url"], KB([
+            [B("حذف", f"del:{row['id']}", "danger")],
+            [B("رجوع", back_target(row, uid), "primary")],
+        ]))
+
+    elif act in ("f", "run", "stop", "rst", "log", "del"):
+        row = q1("SELECT * FROM files WHERE id=?", (arg,))
+        if not can_access(row, uid):
+            return await cb.answer("الملف غير موجود", show_alert=True)
+        fid = row["id"]
+        if act == "run":
+            ok, msg = await start_file(fid)
+            await cb.answer(msg, show_alert=not ok)
+        elif act == "stop":
+            await stop_file(fid)
+            await cb.answer("تم الايقاف")
+        elif act == "rst":
+            await stop_file(fid)
+            ok, msg = await start_file(fid)
+            await cb.answer("تمت اعاده التشغيل" if ok else msg, show_alert=not ok)
+        elif act == "log":
+            lp = file_dir(fid) / "log.txt"
+            txt = lp.read_text("utf-8", errors="ignore")[-3000:] if lp.exists() else ""
+            await cb.answer()
+            return await cb.message.answer(
+                f"<pre>{html.escape(txt)}</pre>" if txt.strip() else "لا يوجد سجل")
+        elif act == "del":
+            target = back_target(row, uid)
+            await stop_file(fid)
+            shutil.rmtree(file_dir(fid), ignore_errors=True)
+            ex("DELETE FROM files WHERE id=?", (fid,))
+            await cb.answer("تم الحذف")
+            cb.data = target
+            return await on_cb(cb)
+        row = q1("SELECT * FROM files WHERE id=?", (fid,))
+        text, kb = file_panel(row, uid)
+        await edit(cb, text, kb)
+
+    elif act in ("ap", "rj"):
+        if not is_owner(uid):
+            return await cb.answer("للمالك فقط", show_alert=True)
+        row = q1("SELECT * FROM files WHERE id=?", (arg,))
+        if not row or row["status"] != "pending":
+            return await cb.answer("تمت معالجه الطلب مسبقا", show_alert=True)
+        if act == "ap":
+            ex("UPDATE files SET status='approved' WHERE id=?", (row["id"],))
+            try:
+                await cb.message.edit_caption(caption=cb.message.caption + "\n\nتمت الموافقه", reply_markup=None)
+            except TelegramBadRequest:
+                pass
+            await cb.answer("جاري الرفع والتشغيل")
+            ok, msg = await start_file(row["id"])
+            note = f"تم الموافقه على ملفك {html.escape(row['name'])}"
+            if not ok:
+                note += f"\nلكن فشل التشغيل: {html.escape(msg)}"
+            await cb.message.answer(f"{html.escape(row['name'])}: {html.escape(msg)}")
+        else:
+            shutil.rmtree(file_dir(row["id"]), ignore_errors=True)
+            ex("DELETE FROM files WHERE id=?", (row["id"],))
+            try:
+                await cb.message.edit_caption(caption=cb.message.caption + "\n\nتم الرفض", reply_markup=None)
+            except TelegramBadRequest:
+                pass
+            await cb.answer("تم الرفض")
+            note = f"تم رفض ملفك {html.escape(row['name'])}"
+        try:
+            await bot.send_message(row["user_id"], note)
+        except Exception:
+            pass
+    else:
+        await cb.answer()
+
+
+@dp.message(F.document)
+async def on_document(m: Message):
+    uid = m.from_user.id
+    kind, tag = waiting.get(uid, (None, "telegram"))
+    doc = m.document
+    if Path(doc.file_name or "").name.lower() == "requirements.txt" and kind not in ("link", "image"):
+        return await handle_requirements(m, doc, kind)
+    if not kind:
+        return await m.answer("اختر نوع الملف من القائمه اولا", reply_markup=home_kb())
+    if kind == "link":
+        return await handle_link(m, doc, doc.file_name or "file", doc.file_size)
+    if kind == "image":
+        if (doc.mime_type or "").startswith("image/"):
+            return await handle_image(m, doc, Path(doc.file_name or "image.jpg").suffix or ".jpg")
+        return await m.answer("هذا ليس ملف صوره", reply_markup=back_kb())
+
+    name = Path(doc.file_name or f"file{KIND_EXT[kind]}").name
+    if not name.lower().endswith(KIND_EXT[kind]):
+        return await m.answer(f"الصيغه غير صحيحه، ارسل ملف {KIND_EXT[kind]}", reply_markup=back_kb())
+    if not is_owner(uid) and count_files(uid) >= USER_LIMIT:
+        return await m.answer(f"وصلت للحد الاقصى ({USER_LIMIT} ملفات)", reply_markup=back_kb())
+    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+        return await m.answer("حجم الملف اكبر من 20 ميجا", reply_markup=back_kb())
+
+    status = "approved" if is_owner(uid) else "pending"
+    fid = ex("INSERT INTO files(user_id,username,name,kind,status,tag,created) VALUES(?,?,?,?,?,?,?)",
+             (uid, m.from_user.username or "", name, kind, status, tag, int(time.time())))
+    d = file_dir(fid)
+    (d / "src").mkdir(parents=True, exist_ok=True)
+    dest = d / "upload.zip" if kind == "zip" else d / "src" / name
+    await bot.download(doc, destination=dest)
+    waiting.pop(uid, None)
+    req = pending_req.pop(uid, None)
+    if req and kind in ("py", "zip"):
+        await put_requirements(fid, kind, req)
+
+    if is_owner(uid):
+        wait = await m.answer("جاري تثبيت المتطلبات وتشغيل الملف")
+        ok, msg = await start_file(fid)
+        return await wait.edit_text(f"{html.escape(name)}: {html.escape(msg)}", reply_markup=back_kb())
+
+    uname = f"@{m.from_user.username}" if m.from_user.username else "لا يوجد"
+    caption = (f"طلب رفع ملف جديد\n"
+               f"ايدي: <code>{uid}</code>\n"
+               f"يوزر: {html.escape(uname)}\n"
+               f"المنصه: {'ديسكورد' if tag == 'discord' else 'تيليجرام'}\n"
+               f"نوع الملف: {KIND_NAMES[kind]}\n"
+               f"اسم الملف: {html.escape(name)}")
+    await bot.send_document(OWNER_ID, doc.file_id, caption=caption, reply_markup=KB([[
+        B("موافقه", f"ap:{fid}", "success"), B("غير موافق", f"rj:{fid}", "danger")]]))
+    await m.answer("تم ارسال ملفك للمراجعه، سيصلك اشعار عند الموافقه او الرفض", reply_markup=back_kb())
+
+
+pending_req = {}
+
+
+async def put_requirements(fid, kind, data):
+    d = file_dir(fid)
+    if kind == "zip":
+        await asyncio.to_thread(prepare_zip, fid)
+        root = find_root(d / "src")
+    else:
+        root = d / "src"
+    f = root / "requirements.txt"
+    old = f.read_bytes() if f.exists() else b""
+    sep = b"\n" if old and not old.endswith(b"\n") else b""
+    f.write_bytes(old + sep + data)
+
+
+async def handle_requirements(m: Message, doc, waiting_kind):
+    uid = m.from_user.id
+    if doc.file_size and doc.file_size > 200_000:
+        return await m.answer("ملف المتطلبات كبير جدا", reply_markup=back_kb())
+    data = (await bot.download(doc)).read()
+    if waiting_kind:
+        pending_req[uid] = data
+        return await m.answer("تم استلام ملف المتطلبات، دز الان ملف البوت وسيتم تثبيتها تلقائيا",
+                              reply_markup=back_kb())
+    row = q1("SELECT * FROM files WHERE user_id=? AND kind IN ('py','zip') ORDER BY id DESC LIMIT 1", (uid,))
+    if not row:
+        return await m.answer("ارفع ملف البوت اولا ثم ارسل ملف المتطلبات", reply_markup=back_kb())
+    await put_requirements(row["id"], row["kind"], data)
+    if row["status"] != "approved":
+        return await m.answer("تم ارفاق ملف المتطلبات وسيتم تثبيتها عند الموافقه على ملفك", reply_markup=back_kb())
+    wait = await m.answer("جاري تثبيت المتطلبات واعاده تشغيل الملف")
+    await stop_file(row["id"])
+    deps_done.discard(row["id"])
+    ok, msg = await start_file(row["id"])
+    await wait.edit_text(f"{html.escape(row['name'])}: {html.escape(msg)}", reply_markup=back_kb())
+
+
+async def handle_link(m: Message, tg_file, filename, size=None):
+    uid = m.from_user.id
+    if size and size > 20 * 1024 * 1024:
+        return await m.answer("حجم الملف اكبر من 20 ميجا (حد تيليجرام للبوتات)", reply_markup=back_kb())
+    wait = await m.answer("جاري رفع الملف")
+    name = Path(filename).name or "file"
+    tmp = TMP / f"{uid}_{int(time.time() * 1000)}_{name}"
+    url = None
+    try:
+        await bot.download(tg_file, destination=tmp)
+        url = await asyncio.to_thread(upload_file_link, tmp, name)
+    except Exception:
+        url = None
+    finally:
+        tmp.unlink(missing_ok=True)
+    if not url:
+        return await wait.edit_text("فشل رفع الملف، حاول مره اخرى", reply_markup=back_kb())
+    await wait.edit_text(url, reply_markup=back_kb(), disable_web_page_preview=True)
+
+
+async def handle_image(m: Message, tg_file, ext=".jpg"):
+    uid = m.from_user.id
+    if not is_owner(uid) and count_files(uid) >= USER_LIMIT:
+        return await m.answer(f"وصلت للحد الاقصى ({USER_LIMIT} ملفات)", reply_markup=back_kb())
+    wait = await m.answer("جاري رفع الصوره")
+    tmp = TMP / f"{uid}_{int(time.time() * 1000)}{ext}"
+    try:
+        await bot.download(tg_file, destination=tmp)
+        url = await asyncio.to_thread(upload_image, tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if not url:
+        return await wait.edit_text("فشل رفع الصوره، حاول مره اخرى", reply_markup=back_kb())
+    ex("INSERT INTO files(user_id,username,name,kind,status,url,created) VALUES(?,?,?,?,?,?,?)",
+       (uid, m.from_user.username or "", "image", "image", "approved", url, int(time.time())))
+    waiting.pop(uid, None)
+    await wait.edit_text(url, reply_markup=back_kb(), disable_web_page_preview=True)
+
+
+@dp.message(F.photo)
+async def on_photo(m: Message):
+    kind = waiting.get(m.from_user.id, (None,))[0]
+    if kind == "link":
+        return await handle_link(m, m.photo[-1], f"photo_{int(time.time())}.jpg", m.photo[-1].file_size)
+    if kind != "image":
+        return await m.answer("اضغط على رفع صوره اولا", reply_markup=home_kb())
+    await handle_image(m, m.photo[-1])
+
+
+@dp.message(F.video | F.audio | F.voice | F.animation | F.video_note)
+async def on_media(m: Message):
+    if waiting.get(m.from_user.id, (None,))[0] != "link":
+        return await m.answer("اضغط على استخراج رابط الملفات اولا", reply_markup=home_kb())
+    if m.video:
+        obj, ext = m.video, ".mp4"
+    elif m.audio:
+        obj, ext = m.audio, ".mp3"
+    elif m.voice:
+        obj, ext = m.voice, ".ogg"
+    elif m.animation:
+        obj, ext = m.animation, ".mp4"
+    else:
+        obj, ext = m.video_note, ".mp4"
+    name = getattr(obj, "file_name", None) or f"media_{int(time.time())}{ext}"
+    await handle_link(m, obj, name, obj.file_size)
+
+
+@dp.error()
+async def on_error(event: ErrorEvent):
+    print("handler error:", repr(event.exception), flush=True)
+    cbq = event.update.callback_query
+    if cbq:
+        try:
+            await cbq.answer("حدث خطأ مؤقت، حاول مره اخرى", show_alert=True)
+        except Exception:
+            pass
+    return True
+
+
+async def main():
+    await bot.set_my_commands([BotCommand(command="start", description="تشغيل البوت")])
+    asyncio.create_task(restore_all())
+    asyncio.create_task(monitor())
+    try:
+        while True:
+            try:
+                await dp.start_polling(bot)
+                break
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                raise
+            except Exception as e:
+                print("polling error, restarting:", repr(e), flush=True)
+                await asyncio.sleep(5)
+    finally:
+        for fid in list(procs):
+            await stop_file(fid, keep_active=True)
+
+
+WELCOME_B64 = (
+    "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"
+    "raGOB7y6qmMcbRkhrdpzvAcvifrwX2udwNU2OGGMQUkWe7hBzg/icfvOPMoDryEU8VCA5loi7660UQ3mSZjfm4L05HVjvWgHdtY+"
+    "q83aTbt6kto6TNd8t63ZFWHbG/736qklklGiLw7auta7rPIf8RXDK5NwdtV1Qesjj9SuMVcghSFCICy3L2IagJpKmyzO9qMmeAH8"
+    "J94D44PxWml2OnrrLZrzS18BO1C8EgfebwI+IJUNZGTb/bhMX6ZpG53ettP+Byx3sKrvV9RV1MT/AF9NkebXA/llc3tSrI7jpWln"
+    "gdtR9+yQHqHNdhYJoS4C26rt87nbLDJ3bj4O3fqiWxPc9NmpHVR614rpDU44nevmarB4qmC5pztkqPWNc1BznYiiYPD2f81gyyXt"
+    "Em7/AFjcnE5w5rfk0LGldcGNkKUUqQZN2a137O1zZpycN78Ru8njZ/VemDVcd+9eR6OZ1PVwzMOHRva8HyOV6WbXiRoe05DgHA9Q"
+    "d/6qki0TIDU5HFaP7daoTagt8I4xU2T/AGnH+S2k2rJOAVoPX1x/aerLhMHZja/umb+Td38ykeRIy/sJGxc7rKeAhY3P9rK4/bZf"
+    "PXr5BbY3B0VEzLsHd3jsE/IYX17M6llm07crnNuZku8wwcPiTha5rqqWtq56mdxdLK8vcT1JU43yVOMeChSVCsApChSgMm7Oar1P"
+    "WdskJw10hjP9ppb+q2Z2osFdo+oyMyU72St+BwfoVpa3zmmrqedpwYpGv+Ryt03lwrrfWU+ctmicG/EZCo1vksjRpRS7duIwQqq5"
+    "UnK7PT9bHb7rT1U0feRxn2mjjggjI8RnK6tWDt2EBy7jRGjn2drbicNqKQDdI3k4f63LhLkmrmNIKZz9qFrttrSM7J546Z5rjIAv"
+    "vRwuqKqOFvF5wviu605DiR9QeLfZb8eKAyG4VDaC1Sd1u2WbDPPgFghO9d7qap2nRQNO4Dad58l0KIllw8gKHOyclVRCAiIgCIiA"
+    "IiIAiIgCIiAKQoRAXCyLSFWI6t8DyA2RuRnk4f5ZWOK7HOa7LXEHqFWcVOOGbFrcytqsaseUfJERWNcIiIApChEBOVKqiAtkjmU2"
+    "z1KqiAsXE8yqoiAIiIAiIgCIiA7TT9f+z7jHI4nu3ey8eCybUMLa6gcGkGSP22ePUfELBgsitNeHUrWSyAPj3e0cZChkox1QuZc4"
+    "2R1T+6c1zHe0MHOFw1JAUqEQBERAd7o3A1BTOI9wOd9CtjRVmHt38wtaaZlZBcu8ke1oEbhlxwspbcYAQfWIhv8AxhUlyWiYHUu2"
+    "p5HdXE/VfJWccklVVyoREQBWVUQGWW+4Gu0hX2yU5lpmieLPNocCR8Mu+B8Fi7XbLgQcEb8hfSjqpKSoEsRw4AtPQgjBHyK+RQG8"
+    "rBeRcbNS1ORtuYA8Z4PG4/z+K5jqrJ4rV2hruyl7+kqJGsjce8YXHAB5j4rLHXikz/vcHH/mBUZkTNcapm7/AFFcZAcgzu/NdUvv"
+    "Wyd7VzSZztvc75lfBXMbCIiAkcVu/T9x7+x0EhO8wNB8wMfotIBZ9pO6Qx2WOKWojY5jnDD3gHGchVkiUZff72LbaampBG2G7MY6"
+    "uPD+a0qXFziXZLic+ZWR6zu4raptNA8Op4d+Qchzjz/RdXZWQmubLVECCAGVwJ3uxwaOuThStgzvNSVRoLBQWaM4fsCWcDkeIHzz"
+    "9FiRX3ramSsqpaiY5fI7aK45UkEIiIAiIgJHBbRtdyM9to5icuMTcjxAwfyWrllWn66NlsEckjGuY4gBzgN3H9VDLR5OivEHq1zq"
+    "YsYDXnHkd4XBXcakcyWsbNG9r9tgB2TneP8ALC6dSirCIiAIiICzRkrJ6RraemYx24MGT58T/JdBQBvfgvIDW+1vPFc24VQ9XLGO"
+    "BLtxwVAOuqpjPO+R33jlfFSoUgIiIAiIgCIiAIiIAiIgCIiAIiICcpk9VCIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIApChEBJU"
+    "IiAIiIAiIgJUIiAIiIAiIgCIiAKVCICcoSoRAEREAREQBERATlMqEQEqERAEREAREQBSoRAEREAREQBERASihEAREQBERAEREARE"
+    "QBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQ"
+    "BERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQB"
+    "ERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBE"
+    "RAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBER"
+    "AEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERA"
+    "EREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAE"
+    "REAREQH/2Q=="
+)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
